@@ -20,6 +20,7 @@ import logging
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -29,6 +30,7 @@ from typing import Any, Dict
 import yaml
 
 from sensors import SensorBus
+from spool import Spool
 from uploader import Uploader
 
 log = logging.getLogger("sensor_logger")
@@ -111,6 +113,47 @@ def wifi_status() -> Dict[str, Any]:
     return info
 
 
+DEFAULT_RECONNECT_CMD = ["sudo", "-n", "/usr/local/sbin/pi-sensor-wifi-reconnect"]
+
+
+def try_wifi_reconnect(cmd: list, timeout: int = 90) -> None:
+    """Run the configured reconnect command; never raises."""
+    log.warning("Attempting to re-establish network connection: %s", " ".join(cmd))
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = (res.stdout + res.stderr).strip()
+        log.info("Reconnect command exited %d%s", res.returncode,
+                 f": {out[-300:]}" if out else "")
+    except (subprocess.SubprocessError, OSError) as exc:
+        log.error("Reconnect command failed: %s", exc)
+
+
+def drain_spool(spool: Spool, uploader: Uploader, max_items: int) -> bool:
+    """Upload spooled readings oldest-first. Returns False if an upload failed.
+
+    A row is deleted only after the server acknowledges it (or permanently
+    rejects it), so a crash or lost connection never loses data. Stops at the
+    first transient failure to preserve ordering and avoid hammering a dead link.
+    """
+    sent = 0
+    while sent < max_items and not _shutdown:
+        batch = spool.peek(1)
+        if not batch:
+            break
+        row_id, payload = batch[0]
+        result = uploader.send(payload, retries=None if sent == 0 else 1)
+        if result == "retry":
+            return False
+        if result == "reject":
+            log.error("Server permanently rejected reading %s; discarding it",
+                      payload.get("timestamp"))
+        spool.delete(row_id)
+        sent += 1
+    if sent > 1:
+        log.info("Uploaded %d spooled reading(s); %d remaining", sent, spool.count())
+    return True
+
+
 def interruptible_sleep(total_seconds: float) -> None:
     """Sleep, but wake quickly on shutdown signal."""
     end = time.monotonic() + total_seconds
@@ -152,7 +195,15 @@ def main() -> int:
     sensor_height_mm = float(meas_cfg.get("sensor_height_mm", 3200))
     up_cfg = config.get("upload", {})
     device_id = str(up_cfg.get("device_id") or socket.gethostname())
-    expected_ssid = config.get("wifi", {}).get("expected_ssid")
+    wifi_cfg = config.get("wifi", {}) or {}
+    expected_ssid = wifi_cfg.get("expected_ssid")
+    reconnect_cmd = wifi_cfg.get("reconnect_command", DEFAULT_RECONNECT_CMD)
+    if isinstance(reconnect_cmd, str):
+        reconnect_cmd = reconnect_cmd.split()
+    reconnect_interval = float(wifi_cfg.get("reconnect_interval_seconds", 300))
+    spool_cfg = config.get("spool", {}) or {}
+    spool_path = str(spool_cfg.get("path", "/var/lib/pi-sensor-logger/spool.db"))
+    drain_batch = int(spool_cfg.get("drain_batch_size", 200))
 
     # ------------------------------------------------------------------ #
     # Sensor init
@@ -212,12 +263,22 @@ def main() -> int:
         retries=int(up_cfg.get("retries", 3)),
     )
 
+    try:
+        spool = Spool(spool_path, max_rows=int(spool_cfg.get("max_rows", 20000)))
+    except (sqlite3.Error, OSError) as exc:
+        log.error("Cannot open spool %s: %s", spool_path, exc)
+        return 5
+    log.info("Spool %s holds %d unsent reading(s)", spool_path, spool.count())
+
     log.info(
         "Measurement loop starting (interval=%ds, device_id=%s, url=%s)",
         interval,
         device_id,
         up_cfg["url"],
     )
+
+    offline_since = None      # monotonic time of first failed cycle in current outage
+    last_reconnect = 0.0      # monotonic time of last reconnect attempt
 
     # ------------------------------------------------------------------ #
     # Main loop
@@ -226,57 +287,79 @@ def main() -> int:
         loop_start = time.monotonic()
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        distance_mm = bus.read_distance_mm(samples=3)
-        tide_height_ft = (
-            round(((sensor_height_mm - distance_mm) / 25.4) / 12, 3)
-            if distance_mm is not None
-            else None
-        )
-        bme = bus.read_bme280()
-        ens = bus.read_ens160(
-            temp_c=bme.get("temperature_c"),
-            hum_pct=bme.get("humidity_pct"),
-        )
-        wifi = wifi_status()
-        if wifi.get("ssid") and wifi.get("ip"):
-            wifi["ssid"] = f"{wifi['ssid']} ({wifi['ip']})"
+        # An unexpected error in one cycle must not take the logger down.
+        try:
+            distance_mm = bus.read_distance_mm(samples=3)
+            tide_height_ft = (
+                round(((sensor_height_mm - distance_mm) / 25.4) / 12, 3)
+                if distance_mm is not None
+                else None
+            )
+            bme = bus.read_bme280()
+            ens = bus.read_ens160(
+                temp_c=bme.get("temperature_c"),
+                hum_pct=bme.get("humidity_pct"),
+            )
+            wifi = wifi_status()
+            if wifi.get("ssid") and wifi.get("ip"):
+                wifi["ssid"] = f"{wifi['ssid']} ({wifi['ip']})"
 
-        payload: Dict[str, Any] = {
-            "device_id": device_id,
-            "timestamp": ts,
-            "distance_mm": distance_mm,
-            "tide_height_ft": tide_height_ft,
-            "temperature_f": (
-                None if bme["temperature_c"] is None
-                else round(bme["temperature_c"] * 9.0 / 5.0 + 32.0, 2)
-            ),
-            "humidity_pct": bme["humidity_pct"],
-            "pressure_hpa": bme["pressure_hpa"],
-            "aqi": ens["aqi"],
-            "tvoc_ppb": ens["tvoc_ppb"],
-            "eco2_ppm": ens["eco2_ppm"],
-            "ens160_data_validity": ens["data_validity"],
-            "wifi": wifi,
-        }
+            payload: Dict[str, Any] = {
+                "device_id": device_id,
+                "timestamp": ts,
+                "distance_mm": distance_mm,
+                "tide_height_ft": tide_height_ft,
+                "temperature_f": (
+                    None if bme["temperature_c"] is None
+                    else round(bme["temperature_c"] * 9.0 / 5.0 + 32.0, 2)
+                ),
+                "humidity_pct": bme["humidity_pct"],
+                "pressure_hpa": bme["pressure_hpa"],
+                "aqi": ens["aqi"],
+                "tvoc_ppb": ens["tvoc_ppb"],
+                "eco2_ppm": ens["eco2_ppm"],
+                "ens160_data_validity": ens["data_validity"],
+                "wifi": wifi,
+            }
 
-        log.info(
-            "Reading: %s",
-            json.dumps({k: v for k, v in payload.items() if k != "wifi"}),
-        )
-
-        if expected_ssid and wifi.get("ssid") and wifi["ssid"] != expected_ssid:
-            log.warning(
-                "Connected to SSID %r but config expects %r",
-                wifi["ssid"],
-                expected_ssid,
+            log.info(
+                "Reading: %s",
+                json.dumps({k: v for k, v in payload.items() if k != "wifi"}),
             )
 
-        if wifi["connected"]:
-            ok = uploader.post(payload)
-            if not ok:
-                log.error("Upload ultimately failed for timestamp %s", ts)
-        else:
-            log.warning("WiFi not connected; skipping upload for %s", ts)
+            if expected_ssid and wifi.get("ssid") and wifi["ssid"] != expected_ssid:
+                log.warning(
+                    "Connected to SSID %r but config expects %r",
+                    wifi["ssid"],
+                    expected_ssid,
+                )
+
+            # Enqueue first so the reading survives a crash or lost link, then
+            # drain the spool oldest-first (missed uploads go out before this one).
+            spool.enqueue(payload)
+            if wifi["connected"]:
+                online = drain_spool(spool, uploader, drain_batch)
+            else:
+                online = False
+                log.warning("WiFi not connected; %d reading(s) spooled", spool.count())
+
+            if online:
+                if offline_since is not None:
+                    log.info("Connection restored after %.0fs",
+                             time.monotonic() - offline_since)
+                offline_since = None
+            else:
+                now_m = time.monotonic()
+                if offline_since is None:
+                    offline_since = now_m
+                    last_reconnect = now_m
+                log.warning("Offline; %d reading(s) waiting in spool", spool.count())
+                if (reconnect_cmd and not args.once
+                        and now_m - last_reconnect >= reconnect_interval):
+                    last_reconnect = now_m
+                    try_wifi_reconnect(reconnect_cmd)
+        except Exception:  # noqa: BLE001
+            log.exception("Unexpected error in measurement cycle; continuing")
 
         if args.once:
             log.info("--once specified; exiting after first reading")
@@ -286,6 +369,7 @@ def main() -> int:
         elapsed = time.monotonic() - loop_start
         interruptible_sleep(max(0.0, interval - elapsed))
 
+    spool.close()
     log.info("Exiting cleanly.")
     return 0
 

@@ -1,7 +1,11 @@
 [Unit]
-Description=Pi Sensor Logger (VL53L1X + BME280 + ENS160 -> HTTPS)
+Description=Pi Sensor Logger (distance + BME280 + ENS160 -> HTTPS, with offline spool)
+# Start after the network is up, but do not depend on it: the logger keeps
+# sampling and spools readings while offline.
 After=network-online.target
 Wants=network-online.target
+# Never give up restarting.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -13,17 +17,21 @@ WorkingDirectory=/opt/pi-sensor-logger
 Environment=CONFIG_PATH=/etc/pi-sensor-logger/config.yaml
 ExecStart=/opt/pi-sensor-logger/venv/bin/python /opt/pi-sensor-logger/main.py --config /etc/pi-sensor-logger/config.yaml
 
-Restart=on-failure
+# Restart on any exit (crash, kill, clean exit), not just non-zero status.
+Restart=always
 RestartSec=5
-StartLimitBurst=10
-StartLimitIntervalSec=300
+
+# Persistent state: systemd creates /var/lib/pi-sensor-logger owned by User=,
+# which holds the missed-upload spool (spool.db). It survives restarts/reboots.
+StateDirectory=pi-sensor-logger
 
 # Send stdout/stderr to the journal (view with: journalctl -u pi-sensor-logger -f)
 StandardOutput=journal
 StandardError=journal
 
 # Modest hardening — sensor access via I2C still works.
-NoNewPrivileges=true
+# NoNewPrivileges is intentionally NOT set: the logger runs a sudo-whitelisted
+# helper (/usr/local/sbin/pi-sensor-wifi-reconnect) to recover Wi-Fi.
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true

@@ -56,30 +56,41 @@ class Uploader:
         else:
             log.warning("Unknown auth type %r; sending unauthenticated", atype)
 
-    def post(self, payload: Dict[str, Any]) -> bool:
-        """POST JSON with exponential backoff. Returns True on 2xx."""
+    # Statuses meaning the payload itself is bad; retrying it can never succeed.
+    # Everything else (5xx, 401/403 from a misconfigured token, 404, network
+    # errors) is treated as transient so no data is discarded.
+    _REJECT_STATUSES = {400, 413, 422}
+
+    def send(self, payload: Dict[str, Any], retries: Optional[int] = None) -> str:
+        """POST JSON with exponential backoff.
+
+        Returns "ok" on 2xx, "reject" if the server permanently refused the
+        payload, or "retry" if it should be tried again later.
+        """
+        attempts = self.retries if retries is None else max(1, int(retries))
         delay = 1.0
-        for attempt in range(1, self.retries + 1):
+        for attempt in range(1, attempts + 1):
             try:
                 resp = self.session.post(self.url, json=payload, timeout=self.timeout)
                 if 200 <= resp.status_code < 300:
                     log.info("Upload OK (HTTP %d)", resp.status_code)
-                    return True
+                    return "ok"
                 log.warning(
                     "Upload returned HTTP %d (attempt %d/%d): %s",
                     resp.status_code,
                     attempt,
-                    self.retries,
+                    attempts,
                     resp.text[:200],
                 )
-                # 4xx (other than 429) is unlikely to succeed on retry
-                if 400 <= resp.status_code < 500 and resp.status_code != 429:
-                    return False
+                if resp.status_code in self._REJECT_STATUSES:
+                    return "reject"
             except requests.RequestException as exc:
-                log.warning(
-                    "Upload attempt %d/%d failed: %s", attempt, self.retries, exc
-                )
-            if attempt < self.retries:
+                log.warning("Upload attempt %d/%d failed: %s", attempt, attempts, exc)
+            if attempt < attempts:
                 time.sleep(delay)
                 delay = min(delay * 2, 30.0)
-        return False
+        return "retry"
+
+    def post(self, payload: Dict[str, Any]) -> bool:
+        """POST JSON with exponential backoff. Returns True on 2xx."""
+        return self.send(payload) == "ok"

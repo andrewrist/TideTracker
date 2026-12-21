@@ -8,6 +8,22 @@ wifi:
   # `nmtui`, or write to /etc/wpa_supplicant/wpa_supplicant.conf.
   expected_ssid: "bluesky"
 
+  # While readings cannot be uploaded, try to bring the network back up this
+  # often (first attempt after this many seconds offline).
+  reconnect_interval_seconds: 300
+  # Command run to reconnect (needs root; install.sh whitelists this helper
+  # in sudoers). Set to "" to disable automatic reconnect attempts.
+  reconnect_command: "sudo -n /usr/local/sbin/pi-sensor-wifi-reconnect"
+
+# Readings that could not be uploaded are stored here and sent (oldest first)
+# as soon as the connection returns.
+spool:
+  path: "/var/lib/pi-sensor-logger/spool.db"
+  # Oldest readings are dropped beyond this many (20000 ~ 14 days at 1/min).
+  max_rows: 20000
+  # Max backlog readings uploaded per measurement cycle.
+  drain_batch_size: 200
+
 upload:
   # Endpoint that will receive a JSON POST every interval.
   url: "https://sensors.bigdatz.com/api/readings"

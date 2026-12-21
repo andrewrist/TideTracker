@@ -34,8 +34,20 @@ echo "==> Copying application files"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 install -m 0644 -o "${RUN_USER}" -g "${RUN_USER}" \
   "${SRC_DIR}/main.py" "${SRC_DIR}/sensors.py" "${SRC_DIR}/uploader.py" \
-  "${SRC_DIR}/requirements.txt" \
+  "${SRC_DIR}/spool.py" "${SRC_DIR}/requirements.txt" \
   "${APP_DIR}/"
+
+echo "==> Installing Wi-Fi reconnect helper + sudoers rule"
+install -m 0755 -o root -g root \
+  "${SRC_DIR}/pi-sensor-wifi-reconnect.sh" /usr/local/sbin/pi-sensor-wifi-reconnect
+SUDOERS_TMP="$(mktemp)"
+echo "${RUN_USER} ALL=(root) NOPASSWD: /usr/local/sbin/pi-sensor-wifi-reconnect" > "${SUDOERS_TMP}"
+if visudo -cf "${SUDOERS_TMP}" >/dev/null; then
+  install -m 0440 -o root -g root "${SUDOERS_TMP}" /etc/sudoers.d/pi-sensor-logger
+else
+  echo "WARNING: sudoers rule failed validation; automatic Wi-Fi reconnect disabled" >&2
+fi
+rm -f "${SUDOERS_TMP}"
 
 if [[ ! -f "${CFG_DIR}/config.yaml" ]]; then
   echo "==> Installing default config (edit it before starting the service!)"
@@ -88,6 +100,10 @@ Install complete.
   3. Follow the logs:
        sudo journalctl -u ${SERVICE_NAME} -f
        tail -f ${LOG_FILE}
+
+  Missed uploads are spooled in /var/lib/pi-sensor-logger/spool.db and sent
+  automatically when the connection returns. Check the backlog with:
+       sudo sqlite3 /var/lib/pi-sensor-logger/spool.db 'select count(*) from spool'
 
   4. Test once without the service running:
        sudo -u ${RUN_USER} ${APP_DIR}/venv/bin/python \\

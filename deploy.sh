@@ -28,6 +28,7 @@ DEPLOY_FILES=(
     main.py
     requirements.txt
     sensors.py
+    spool.py
     uploader.py
 )
 
@@ -82,6 +83,31 @@ if [[ -d "$VENV_DIR" ]]; then
 else
     info "WARNING: virtualenv not found at $VENV_DIR — skipping pip install."
     info "         Run install.sh to create the venv, then re-run this script."
+fi
+
+# 4b. Refresh the Wi-Fi helper, sudoers rule and systemd unit (idempotent).
+UNIT_DST="/etc/systemd/system/$SERVICE_NAME.service"
+if [[ -f "$UNIT_DST" ]]; then
+    RUN_USER="$(sed -n 's/^User=//p' "$UNIT_DST" | head -1)"
+    RUN_GROUP="$(sed -n 's/^Group=//p' "$UNIT_DST" | head -1)"
+    RUN_USER="${RUN_USER:-pi}"; RUN_GROUP="${RUN_GROUP:-$RUN_USER}"
+
+    info "Updating Wi-Fi reconnect helper and sudoers rule …"
+    install -m 0755 -o root -g root "$REPO_DIR/pi-sensor-wifi-reconnect.sh" \
+        /usr/local/sbin/pi-sensor-wifi-reconnect
+    SUDOERS_TMP="$(mktemp)"
+    echo "$RUN_USER ALL=(root) NOPASSWD: /usr/local/sbin/pi-sensor-wifi-reconnect" > "$SUDOERS_TMP"
+    if visudo -cf "$SUDOERS_TMP" >/dev/null; then
+        install -m 0440 -o root -g root "$SUDOERS_TMP" /etc/sudoers.d/pi-sensor-logger
+    else
+        info "WARNING: sudoers rule failed validation; automatic Wi-Fi reconnect disabled"
+    fi
+    rm -f "$SUDOERS_TMP"
+
+    info "Updating systemd unit (User=$RUN_USER Group=$RUN_GROUP) …"
+    install -m 0644 "$REPO_DIR/$SERVICE_NAME.service" "$UNIT_DST"
+    sed -i "s/^User=.*/User=$RUN_USER/; s/^Group=.*/Group=$RUN_GROUP/" "$UNIT_DST"
+    systemctl daemon-reload
 fi
 
 # 5. Restart service (if it exists and systemd is available)
